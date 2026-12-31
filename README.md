@@ -7,9 +7,17 @@ It is a SANA-II driver: once it is installed, your TCP/IP stack (Roadshow,
 which comes with AmigaOS 4.1, or [rustsocket](https://github.com/derfsss/RustSocket))
 can use the card like any other network card.
 
-> **Status: beta.** The driver passes all 32 checks of the SANA-II test
+> **Status: beta.** Version 0.2 passed all 32 checks of the SANA-II test
 > program s2test on QEMU (AmigaOne, Pegasos II and Sam460 machines), and
 > every check of the SANA-II extensions test s2xtest that applies to it.
+> Version 0.3 has the fixes of virtionet.device 1.2 (multicast addresses
+> belong to the program that added them, a safer Close and AbortIO, and a
+> 68k jump table). On the QEMU AmigaOne it passes 32 of the 33 checks of
+> today's s2test (the diagnostics build all 33: the last one needs its
+> test command), the fault, leak and torture runs with the diagnostics
+> build, 68k callers and checked transfers under Roadshow. The safer
+> Close and AbortIO are fixed by reading the code: no test provokes the
+> fault. s2xtest and the other two machines were not run again.
 > It has not been tried on a real card yet. If you have one, your test
 > results are very welcome.
 
