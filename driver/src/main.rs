@@ -3890,13 +3890,14 @@ impl Unit {
 
 unsafe fn wait_ready(u: &Unit) -> bool {
     let Ok(mut timer) = AmigaTimer::open(TimerUnit::MicroHz) else { return false };
-    let mut waited = 0;
+    // By the clock: a short delay takes longer than asked (about 16 ms
+    // for 5 ms on QEMU), and a count of delays is no bound.
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !u.worker.is_ready() {
-        if waited >= STOP_BOUND_MS || u.running.load(Ordering::Acquire) == 0 {
+        if arch::timebase().wrapping_sub(t0) >= bound || u.running.load(Ordering::Acquire) == 0 {
             return false;
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
     true
 }
@@ -3936,14 +3937,15 @@ unsafe fn stop_unit(u: &'static Unit) -> Result<(), String> {
         u.stuck.store(1, Ordering::Release);
         return Err(alloc::format!("the unit task did not stop within {} ms", STOP_BOUND_MS));
     }
-    let mut waited = 0;
+    // By the clock: a short delay takes longer than asked (about 16 ms
+    // for 5 ms on QEMU), and a count of delays is no bound.
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !sys::exec_find_task(TASK_NAMES[n].as_ptr() as _).is_null() {
-        if waited >= STOP_BOUND_MS {
+        if arch::timebase().wrapping_sub(t0) >= bound {
             u.stuck.store(1, Ordering::Release);
             return Err("the unit task answered but did not go".into());
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
     u.regs_ready.store(0, Ordering::Release);
     drop(u.tx.with(|t| t.take())); // the card is reset: EndDMA and FreeVec
@@ -3989,6 +3991,8 @@ fn req_len(ior: *mut IORequest) -> u16 {
     unsafe { core::ptr::read_unaligned((ior as *const u8).add(18) as *const u16) }
 }
 const S2REQ_SIZE: u16 = 88;
+/// sizeof(struct IOStdReq).
+const IOSTDREQ_SIZE: u16 = 48;
 
 #[no_mangle]
 pub extern "C" fn rust_net_init() -> i32 {
@@ -4062,7 +4066,13 @@ pub extern "C" fn rust_dev_open(ior: *mut IORequest, unit_number: u32, flags: u3
     // SAFETY: the caller's request; start/stop under OPEN_LOCK.
     unsafe {
         with_open_lock(|| {
-            let full = req_len(ior) >= S2REQ_SIZE;
+            // Every command reads and writes the IOStdReq fields. 0 is
+            // let through: hand-built requests often leave mn_Length unset.
+            let len = req_len(ior);
+            if len != 0 && len < IOSTDREQ_SIZE {
+                return IOERR_BADLENGTH;
+            }
+            let full = len >= S2REQ_SIZE;
             if u.opens.load(Ordering::Acquire) == 0 && u.running.load(Ordering::Acquire) == 0 {
                 if u.stuck.load(Ordering::Acquire) != 0 {
                     return IOERR_OPENFAIL;
