@@ -869,9 +869,11 @@ struct Shared {
     mtu: u32,
     bps: u32,
     last_start: TimeVal,
-    mcast: Vec<([u8; 6], u32)>,
+    /// One entry per S2_ADDMULTICASTADDRESS, with the opener that sent it:
+    /// its Close takes its entries away.
+    mcast: Vec<([u8; 6], *mut Opener)>,
     /// Large S2_ADDMULTICASTADDRESSES ranges in force (all multicast).
-    mcast_wide: Vec<(u64, u64, u32)>,
+    mcast_wide: Vec<(u64, u64, *mut Opener)>,
     promisc_openers: u32,
     exclusive: bool,
     /// Packet types each opener has queued CMD_READs for: a frame of one of
@@ -2828,6 +2830,15 @@ unsafe fn abort_traffic(u: &Unit, net: &mut Net, error: i8, wire: u32) {
     }
 }
 
+/// Out of service between recovery tries: fail the writes that wait for
+/// a transmit slot. Nothing serves them until the device works again.
+unsafe fn fail_pending_writes(u: &Unit) {
+    let pending = u.tx.with(|tx| tx.as_mut().map(|t| core::mem::take(&mut t.pending)).unwrap_or_default());
+    for t in pending {
+        t.end(S2ERR_OUTOFSERVICE, S2WERR_RCVREL_HDW_ERR);
+    }
+}
+
 unsafe fn serve(u: &'static Unit, net: &mut Net, r: S2Req, timer: &mut AmigaTimer) {
     let now = timer.get_sys_time();
     let now = TimeVal { Seconds: now.secs, Microseconds: now.micros };
@@ -2906,47 +2917,54 @@ unsafe fn serve(u: &'static Unit, net: &mut Net, r: S2Req, timer: &mut AmigaTime
                 return;
             }
             let add = cmd == S2_ADDMULTICASTADDRESS || cmd == S2_ADDMULTICASTADDRESSES;
+            // A reference belongs to the opener that added it: only that
+            // opener's delete takes it away, and its Close takes the rest.
+            let op = r.buffer_management() as *mut Opener;
+            let gone = (S2ERR_BAD_STATE, S2WERR_BAD_MULTICAST);
             let res = u.shared.with(|s| {
                 if h - l + 1 > MCAST_RANGE_MAX {
                     if add {
-                        match s.mcast_wide.iter_mut().find(|e| e.0 == l && e.1 == h) {
-                            Some(e) => e.2 += 1,
-                            None => s.mcast_wide.push((l, h, 1)),
+                        if s.mcast_wide.len() >= 4 * MCAST_TABLE_MAX {
+                            return Err((S2ERR_NO_RESOURCES, S2WERR_MULTICAST_FULL));
                         }
-                    } else if let Some(pos) = s.mcast_wide.iter().position(|e| e.0 == l && e.1 == h) {
-                        s.mcast_wide[pos].2 -= 1;
-                        if s.mcast_wide[pos].2 == 0 {
-                            s.mcast_wide.remove(pos);
-                        }
+                        s.mcast_wide.push((l, h, op));
+                        return Ok(());
                     }
-                    return Ok(());
+                    return match s.mcast_wide.iter().position(|e| e.0 == l && e.1 == h && e.2 == op) {
+                        Some(pos) => {
+                            s.mcast_wide.remove(pos);
+                            Ok(())
+                        }
+                        None => Err(gone),
+                    };
                 }
+                let mut missing = false;
                 for v in l..=h {
                     let mac = u64_mac(v);
                     if add {
-                        match s.mcast.iter_mut().find(|e| e.0 == mac) {
-                            Some(e) => e.1 += 1,
-                            None => {
-                                if s.mcast.len() >= 4 * MCAST_TABLE_MAX {
-                                    return Err((S2ERR_NO_RESOURCES, S2WERR_MULTICAST_FULL));
-                                }
-                                s.mcast.push((mac, 1));
-                            }
+                        if s.mcast.len() >= 4 * MCAST_TABLE_MAX {
+                            return Err((S2ERR_NO_RESOURCES, S2WERR_MULTICAST_FULL));
                         }
-                    } else if let Some(pos) = s.mcast.iter().position(|e| e.0 == mac) {
-                        s.mcast[pos].1 -= 1;
-                        if s.mcast[pos].1 == 0 {
-                            s.mcast.remove(pos);
+                        s.mcast.push((mac, op));
+                    } else {
+                        match s.mcast.iter().position(|e| e.0 == mac && e.1 == op) {
+                            Some(pos) => {
+                                s.mcast.remove(pos);
+                            }
+                            None => missing = true,
                         }
                     }
                 }
-                Ok(())
-            });
-            match res {
-                Ok(()) => {
-                    net.apply_rx_mode();
-                    r.reply(0, 0);
+                if missing {
+                    Err(gone)
+                } else {
+                    Ok(())
                 }
+            });
+            // Also after a failure: part of a range may have changed.
+            net.apply_rx_mode();
+            match res {
+                Ok(()) => r.reply(0, 0),
                 Err((e, w)) => r.reply(e, w),
             }
         }
@@ -3663,6 +3681,7 @@ extern "C" fn unit_task(n: u32) {
                         u.cmdq.done();
                         S2Req::from_raw(r.as_ptr()).unwrap().reply(S2ERR_OUTOFSERVICE, S2WERR_RCVREL_HDW_ERR);
                     }
+                    fail_pending_writes(u);
                     continue;
                 }
                 recoveries_in_a_row += 1;
@@ -3680,6 +3699,7 @@ extern "C" fn unit_task(n: u32) {
                         u.cmdq.done();
                         S2Req::from_raw(r.as_ptr()).unwrap().reply(S2ERR_OUTOFSERVICE, S2WERR_RCVREL_HDW_ERR);
                     }
+                    fail_pending_writes(u);
                     continue;
                 }
                 serial_println!("{} unit {}: recovering ({} in a row): {}", NAME, n, recoveries_in_a_row, why);
@@ -3704,6 +3724,7 @@ extern "C" fn unit_task(n: u32) {
                             u.out_of_service.store(1, Ordering::Release);
                             retry_at = tb + rest_s * tb_hz;
                             rest_s = (rest_s * 2).min(32);
+                            fail_pending_writes(u);
                         }
                         continue;
                     }
@@ -4110,7 +4131,12 @@ pub extern "C" fn rust_dev_close(ior: *mut IORequest) {
     // SAFETY: the caller's request, opened on this device.
     unsafe {
         with_open_lock(|| {
+            // Under the receive lock: the unit task, or a writer that takes
+            // the received frames itself, may be inside this opener's filter
+            // or copy hook, with one of its reads in hand. Order: the open
+            // lock, the receive lock, the transmit lock, the shared state.
             if req_len(ior) >= S2REQ_SIZE {
+                u.rxl.with(|_| {
                 let r = S2Req::from_raw(ior).unwrap();
                 let op = r.buffer_management() as *mut Opener;
                 let (found, left_reads, leftover) = u.shared.with(|s| {
@@ -4118,6 +4144,8 @@ pub extern "C" fn rust_dev_close(ior: *mut IORequest) {
                     s.openers.remove(pos);
                     s.read_types.retain(|&(_, o)| o != op);
                     s.tracked.retain(|&(_, _, o)| o != op);
+                    s.mcast.retain(|e| e.1 != op);
+                    s.mcast_wide.retain(|e| e.2 != op);
                     if (*op).flags & SANA2OPF_MINE != 0 {
                         s.exclusive = false;
                     }
@@ -4179,6 +4207,7 @@ pub extern "C" fn rust_dev_close(ior: *mut IORequest) {
                     u.rx_mode_dirty.store(1, Ordering::Release);
                     u.worker.wake();
                 }
+                });
             }
             if u.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
                 if let Err(e) = stop_unit(u) {
@@ -4639,6 +4668,25 @@ pub extern "C" fn rust_dev_abort_io(ior: *mut IORequest) {
                     None => Found::No,
                 }
             }),
+            f => f,
+        };
+        // A read that is being offered to the stack's filter is in no
+        // list for that moment, and comes back if the filter refuses the
+        // frame: let the receive pass end, then look once more.
+        let found = match found {
+            Found::No => {
+                u.rxl.with(|_| ());
+                u.shared.with(|s| {
+                    if let Some(rd) = s.reads.iter().position(|rd| rd.r == r).and_then(|pos| s.reads.remove(pos)) {
+                        return Found::Read(rd);
+                    }
+                    if let Some(pos) = s.orphans.iter().position(|&o| o == r) {
+                        s.orphans.remove(pos);
+                        return Found::Other;
+                    }
+                    Found::No
+                })
+            }
             f => f,
         };
         match found {
